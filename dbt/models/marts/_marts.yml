@@ -1,0 +1,405 @@
+# ============================================================
+# Tests + documentation des modèles MARTS
+# ============================================================
+# Ce fichier joue un DOUBLE rôle :
+#   1. Tests automatisés exécutés par `dbt test` (qualité des données)
+#   2. Documentation générée par `dbt docs generate` (descriptions des
+#      modèles et colonnes utilisées dans le site HTML)
+#
+# Convention de sévérité dans ce projet :
+#   * error (défaut) → bloque le build, qualité non négociable
+#       → PK, FK, unicité, énumérations, plages physiques strictes
+#   * warn           → signale sans bloquer
+#       → plages physiques où des outliers ponctuels sont attendus
+#
+# Tous les tests stockent leurs lignes en échec dans le schéma d'audit
+# DBT grâce à `+store_failures: true` (dbt_project.yml). Utile pour le
+# debug ET la soutenance (montrer le tableau des lignes problématiques).
+
+version: 2
+
+models:
+
+  # ============================================================
+  # 1) dim_date - dimension calendaire
+  # ============================================================
+  - name: dim_date
+    description: >
+      Dimension calendaire couvrant 2024-2025 (731 jours).
+      Permet aux Data Scientists d'agréger par semaine, mois, saison
+      météo, weekend ou jour férié sans réécrire les calculs à chaque
+      requête. Générée via dbt_utils.date_spine.
+
+    columns:
+      - name: date_sk
+        description: "Clé primaire au format YYYYMMDD (ex: 20241002). Humainement lisible et utilisable directement comme entier dans les FK."
+        data_tests:
+          - unique
+          - not_null
+
+      - name: date
+        description: "La date elle-même au format DATE. Sert de clé naturelle pour la jointure avec fact_observation_meteo (qui fait CAST(observation_ts_utc AS date))."
+        data_tests:
+          - unique
+          - not_null
+
+      - name: year
+        description: "Année sur 4 chiffres (2024 ou 2025 dans ce périmètre)."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: [2024, 2025]
+
+      - name: quarter
+        description: "Trimestre (1 à 4)."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: [1, 2, 3, 4]
+
+      - name: month
+        description: "Mois (1 à 12)."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+
+      - name: day
+        description: "Jour du mois (1 à 31)."
+        data_tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: "between 1 and 31"
+
+      - name: iso_week
+        description: "Numéro de semaine ISO 8601 (1 à 53)."
+        data_tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: "between 1 and 53"
+
+      - name: day_of_year
+        description: "Jour julien (1 à 366 pour les années bissextiles)."
+        data_tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: "between 1 and 366"
+
+      - name: day_of_week_iso
+        description: "Jour de la semaine en convention ISO (1 = lundi, ..., 7 = dimanche)."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: [1, 2, 3, 4, 5, 6, 7]
+
+      - name: day_name
+        description: "Nom anglais du jour (ex: 'Monday'). Padding Postgres à 9 caractères, à trim côté requête si besoin."
+
+      - name: month_name
+        description: "Nom anglais du mois (ex: 'October'). Padding Postgres à 9 caractères."
+
+      - name: is_weekend
+        description: "Drapeau samedi/dimanche."
+        data_tests:
+          - not_null
+
+      - name: season
+        description: "Saison météorologique (différente de l'astronomique). winter=déc-fév, spring=mars-mai, summer=juin-août, autumn=sept-nov."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['winter', 'spring', 'summer', 'autumn']
+
+      - name: is_holiday_fr
+        description: "Drapeau jour férié français. Inclut les 8 fériés fixes + les fériés mobiles 2024-2025 calculés à partir de Pâques."
+        data_tests:
+          - not_null
+
+      - name: dbt_loaded_at
+        description: "Timestamp d'exécution du dbt run qui a matérialisé la table."
+
+
+  # ============================================================
+  # 2) dim_weather_stations - dimension stations météo
+  # ============================================================
+  - name: dim_weather_stations
+    description: >
+      Table de dimension des 6 stations météo du périmètre Forecast 2.0
+      (4 stations professionnelles InfoClimat + 2 stations amateurs Weather
+      Underground). Réponse directe à l'exigence Mission d'intégrer les
+      métadonnées des stations dans une dim dédiée. La surrogate key
+      station_sk (MD5 de station_id + source_network) sert de FK dans
+      fact_observation_meteo.
+
+    # ─── Tests au niveau MODÈLE (multi-colonnes) ─────────────────
+    data_tests:
+      # La clé naturelle (station_id, source_network) doit être unique
+      # même si station_id seul pourrait ne pas l'être (deux réseaux
+      # différents pourraient avoir le même ID interne).
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - station_id
+            - source_network
+
+    columns:
+      - name: station_sk
+        description: "Clé primaire technique (hash MD5 de station_id + source_network). Stable tant que la clé naturelle ne change pas. Utilisée comme FK dans fact_observation_meteo."
+        data_tests:
+          - unique
+          - not_null
+
+      - name: station_id
+        description: "Identifiant de la station chez le réseau source. Ex: '07015' (InfoClimat Lille-Lesquin) ou 'ILAMAD25' (WU La Madeleine)."
+        data_tests:
+          - not_null
+
+      - name: source_network
+        description: "Réseau de provenance. Discrimine la source de données et complète station_id pour former la clé naturelle."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['infoclimat', 'weather_underground']
+
+      - name: station_name
+        description: "Nom usuel de la station tel que donné par la source (ex: 'Lille-Lesquin' ou 'WeerstationBS')."
+        data_tests:
+          - not_null
+
+      - name: station_class
+        description: "Classification métier. Toutes les stations InfoClimat sont 'professional', toutes les WU sont 'amateur'."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['professional', 'amateur']
+
+      - name: station_type
+        description: "Sous-type d'instrumentation InfoClimat ('synop' pour les stations synoptiques officielles MétéoFrance, 'static' pour les stations pro non-synoptiques). NULL pour les stations Weather Underground."
+
+      - name: latitude
+        description: "Latitude en degrés décimaux (WGS84). Pour le périmètre actuel : ~50-51°N (Hauts-de-France et Belgique)."
+        data_tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: "between -90 and 90"
+
+      - name: longitude
+        description: "Longitude en degrés décimaux (WGS84). Pour le périmètre actuel : ~2-3°E."
+        data_tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: "between -180 and 180"
+
+      - name: elevation_m
+        description: "Altitude en mètres au-dessus du niveau de la mer."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: "between -500 and 9000"
+              config:
+                severity: warn
+
+      - name: city
+        description: "Ville où la station est installée."
+
+      - name: state
+        description: "État/région. NULL en France et en Belgique."
+
+      - name: country
+        description: "Code pays ISO 3166-1 alpha-2."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['FR', 'BE']
+
+      - name: hardware
+        description: "Marque/modèle du capteur physique. Renseigné uniquement pour les stations WU (NULL pour InfoClimat)."
+
+      - name: software
+        description: "Logiciel embarqué qui pousse les données vers le réseau. Renseigné uniquement pour les stations WU."
+
+      - name: license_code
+        description: "Code de licence des données (InfoClimat uniquement, NULL pour WU)."
+
+      - name: license_source
+        description: "Source détentrice de la licence (InfoClimat uniquement)."
+
+      - name: dbt_loaded_at
+        description: "Timestamp d'exécution du dbt run qui a matérialisé la table."
+
+
+  # ============================================================
+  # 3) fact_observation_meteo - TABLE DE FAITS
+  # ============================================================
+  - name: fact_observation_meteo
+    description: >
+      Table de faits centrale du modèle dimensionnel.
+      Une ligne = une observation météo prise par une station à un instant t.
+      ~4 950 lignes attendues (6 stations × période oct. 2024).
+      Toutes les mesures sont harmonisées en système international
+      (°C, hPa, km/h, mm) dans la couche intermediate.
+
+    # ─── Tests au niveau MODÈLE (multi-colonnes) ─────────────────
+    data_tests:
+      # LE test critique : la clé naturelle composite (station_sk,
+      # observation_ts_utc) doit être unique. Si ce test casse, c'est
+      # qu'on a un doublon d'observation, donc une fact corrompue.
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - station_sk
+            - observation_ts_utc
+
+    columns:
+
+      # ─── Foreign keys vers les dimensions ────────────────────────
+      - name: station_sk
+        description: "FK vers dim_weather_stations.station_sk. Identifie la station qui a produit l'observation."
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('dim_weather_stations')
+              field: station_sk
+
+      - name: date_sk
+        description: "FK vers dim_date.date_sk. Permet d'agréger les observations par semaine, mois, saison, etc."
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('dim_date')
+              field: date_sk
+
+      # ─── Clé naturelle (degenerate dimension) ────────────────────
+      - name: observation_ts_utc
+        description: "Timestamp UTC de l'observation. Combiné avec station_sk, forme la clé naturelle unique de la fact."
+        data_tests:
+          - not_null
+
+      - name: source_network
+        description: "Réseau de provenance, dupliqué depuis dim_weather_stations pour faciliter les filtres rapides sans jointure."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['infoclimat', 'weather_underground']
+
+      # ─── MESURES atmosphériques ──────────────────────────────────
+      - name: temperature_c
+        description: "Température de l'air en degrés Celsius. Plage physique réaliste pour la France/Belgique : -25 à +45°C, avec marge de sécurité capteur."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: "between -50 and 60"
+
+      - name: dew_point_c
+        description: "Point de rosée en degrés Celsius. Par définition physique : dew_point_c <= temperature_c (testé en cohérence inter-colonnes via un test singulier)."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: "between -50 and 50"
+
+      - name: humidity_pct
+        description: "Humidité relative en pourcentage. Bornée par définition : [0, 100]."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: "between 0 and 100"
+
+      - name: pressure_hpa
+        description: "Pression atmosphérique en hectopascals (= millibars). Plage physique terrestre : ~870 (typhon) à ~1085 (anticyclone Sibérie)."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: "between 800 and 1100"
+
+      # ─── MESURES vent ────────────────────────────────────────────
+      - name: wind_speed_kmh
+        description: "Vitesse moyenne du vent en km/h. Par construction physique : wind_speed_kmh <= wind_gust_kmh (testé via test singulier)."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: ">= 0 and wind_speed_kmh < 300"
+
+      - name: wind_gust_kmh
+        description: "Vitesse de rafale en km/h. Mesure la pointe instantanée sur l'intervalle."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: ">= 0 and wind_gust_kmh < 400"
+
+      - name: wind_direction_deg
+        description: "Direction du vent en degrés (0 = Nord, 90 = Est, 180 = Sud, 270 = Ouest, 360 = Nord aussi)."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: "between 0 and 360"
+
+      # ─── MESURES précipitations ──────────────────────────────────
+      - name: precip_rate_mmh
+        description: "Taux de précipitation instantané en mm/h (mesuré par les stations Weather Underground). NULL pour InfoClimat."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: precip_accum_mm
+        description: "Cumul de précipitations en mm depuis le début de la journée WU. NULL pour InfoClimat."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: precip_1h_mm
+        description: "Cumul de précipitations sur 1 heure en mm (mesuré par InfoClimat). NULL pour Weather Underground."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: precip_3h_mm
+        description: "Cumul de précipitations sur 3 heures en mm (mesuré par InfoClimat). NULL pour Weather Underground."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      # ─── MESURES rayonnement (WU-only) ───────────────────────────
+      - name: uv_index
+        description: "Indice UV (échelle OMS de 0 à 11+). NULL pour InfoClimat."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: "between 0 and 15"
+              config:
+                severity: warn
+
+      - name: solar_wm2
+        description: "Rayonnement solaire en W/m². Maximum théorique terrestre ~1361 W/m² (constante solaire). NULL pour InfoClimat."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: "between 0 and 1500"
+
+      # ─── MESURES InfoClimat-only ─────────────────────────────────
+      - name: visibility_m
+        description: "Visibilité horizontale en mètres (InfoClimat synop uniquement). NULL pour WU."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: snow_depth_cm
+        description: "Hauteur de neige au sol en cm (InfoClimat synop uniquement). NULL pour WU."
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: cloud_cover
+        description: >
+          Nébulosité en octas OMM (échelle 0-8, stockée en VARCHAR pour préserver
+          la donnée source telle quelle). 0 = ciel clair, 8 = ciel totalement couvert.
+          NULL pour WU et pour les obs InfoClimat hors stations synoptiques.
+        data_tests:
+          - accepted_values:
+              values: ['0', '1', '2', '3', '4', '5', '6', '7', '8']
+              quote: true
+              config:
+                severity: warn
+
+      - name: weather_code_omm
+        description: >
+          Code temps présent OMM (Organisation Météorologique Mondiale), table 4677.
+          Stocké en VARCHAR (1 à 2 chiffres) pour préserver le format source.
+          Toujours NULL dans le jeu de données actuel (les stations InfoClimat
+          du périmètre ne reportent pas ce champ). Test conservé pour la robustesse
+          future si la source commence à renseigner ce champ.
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: "~ '^[0-9]{1,2}$'"
+              config:
+                severity: warn
+
+      - name: dbt_loaded_at
+        description: "Timestamp d'exécution du dbt run qui a matérialisé la table."

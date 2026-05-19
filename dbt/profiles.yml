@@ -11,9 +11,9 @@ greencoop:
   outputs:
     dev:
       type: postgres
-      host: localhost
+      host: "{{ env_var('DBT_HOST') }}"
       port: 5432
-      user: dbt
+      user: "{{ env_var('DBT_USER') }}"
       password: "{{ env_var('DBT_PASSWORD') }}"
       dbname: greencoop_warehouse
       schema: staging

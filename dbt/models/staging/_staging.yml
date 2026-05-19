@@ -1,0 +1,261 @@
+# ============================================================
+# Tests + documentation des modèles STAGING
+# ============================================================
+# Rôle des tests à ce niveau : valider le CONTRAT avec les sources Airbyte.
+# Si la source change de format ou si Airbyte renomme un champ, on veut
+# le savoir TÔT (en staging) plutôt qu'en marts où le diagnostic est plus
+# coûteux. Principe fail-fast.
+#
+# Ce qu'on NE teste PAS ici (déjà couvert en marts) :
+#   * Plages physiques (température, pression, etc.)
+#   * Relations entre dimensions (FK)
+#
+# Ce qu'on teste ici (spécifique au staging) :
+#   * Présence des identifiants (not_null sur station_id, timestamps)
+#   * Unicité de la clé naturelle par source
+#   * Énumérations métier (types de stations, directions cardinales)
+
+version: 2
+
+models:
+
+  # ============================================================
+  # 1) stg_infoclimat__observations
+  # ============================================================
+  - name: stg_infoclimat__observations
+    description: >
+      Staging des observations horaires des 4 stations InfoClimat (Hauts-de-France).
+      Le JSONB 'hourly' de raw.raw_infoclimat est explosé en ~1 143 lignes
+      (60 obs synop pour Lille-Lesquin + 361 obs × 3 stations static).
+      Les données sont déjà en système international (°C, hPa, km/h, mm)
+      et déjà en UTC (champ dh_utc) — aucune conversion nécessaire.
+
+    # Clé naturelle composite : une station ne peut pas avoir deux observations
+    # au même timestamp. Si ce test casse, c'est qu'on a un doublon dans le JSON
+    # source (improbable) ou que l'explosion JSONB a généré une duplication.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - station_id
+            - observation_ts_utc
+
+    columns:
+      - name: station_id
+        description: "Identifiant InfoClimat de la station (clé du dict 'hourly'). Valeurs attendues : '07015', '00052', '000R5', 'STATIC0010'."
+        data_tests:
+          - not_null
+
+      - name: id_station_in_obs
+        description: >
+          Identifiant de station répété DANS l'observation (champ 'id_station').
+          Garde pour audit : doit être identique à station_id (clé externe du dict).
+          Un test métier vérifie cette cohérence dans la couche de tests singuliers.
+
+      - name: observation_ts_utc
+        description: "Timestamp UTC de l'observation (champ 'dh_utc' du JSON). Déjà en UTC, pas de conversion nécessaire."
+        data_tests:
+          - not_null
+
+
+  # ============================================================
+  # 2) stg_infoclimat__stations
+  # ============================================================
+  - name: stg_infoclimat__stations
+    description: >
+      Staging des métadonnées des 4 stations InfoClimat. Le array JSONB 'stations'
+      est explosé en 4 lignes via jsonb_array_elements. Aucune harmonisation
+      avec WU à ce niveau (faite en intermediate).
+
+    columns:
+      - name: station_id
+        description: "Identifiant unique de la station chez InfoClimat."
+        data_tests:
+          - unique
+          - not_null
+
+      - name: station_name
+        description: "Nom usuel de la station (ex: 'Lille-Lesquin', 'Armentières')."
+        data_tests:
+          - not_null
+
+      - name: latitude
+        description: "Latitude en degrés décimaux (WGS84)."
+        data_tests:
+          - not_null
+
+      - name: longitude
+        description: "Longitude en degrés décimaux (WGS84)."
+        data_tests:
+          - not_null
+
+      - name: elevation_m
+        description: "Altitude en mètres au-dessus du niveau de la mer."
+
+      - name: station_type
+        description: >
+          Sous-type d'instrumentation InfoClimat. 'synop' = station synoptique
+          professionnelle (réseau MétéoFrance, ex: Lille-Lesquin).
+          'static' = autre station InfoClimat (Armentières, Bergues, Hazebrouck).
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['synop', 'static']
+
+      - name: license_code
+        description: "Code de licence des données (ex: 'CC-BY-NC-SA-4.0')."
+
+      - name: license_source
+        description: "Source détentrice de la licence (typiquement 'InfoClimat')."
+
+      - name: license_url
+        description: "URL des conditions d'utilisation de la licence."
+
+
+  # ============================================================
+  # 3) stg_wu__la_madeleine - station ILAMAD25 (France)
+  # ============================================================
+  - name: stg_wu__la_madeleine
+    description: >
+      Staging des observations Weather Underground pour la station ILAMAD25
+      (La Madeleine, FR, 50.659°N 3.07°E). ~1 908 lignes (fréquence ~5 min).
+      ⚠️ Unités IMPÉRIALES (°F, mph, inHg, in) — conversion vers SI dans intermediate.
+      ⚠️ Timestamps en HEURE LOCALE Europe/Paris — conversion UTC dans intermediate.
+
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - station_id
+            - observation_ts_local
+
+    columns:
+      - name: station_id
+        description: "Identifiant Weather Underground (constant 'ILAMAD25' pour ce staging)."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['ILAMAD25']
+
+      - name: observation_ts_local
+        description: "Timestamp en heure locale (combinaison des champs Date + Time du source). Sera converti en UTC dans intermediate."
+        data_tests:
+          - not_null
+
+      - name: temperature_f
+        description: "Température en degrés Fahrenheit. Parsée depuis le format string '56.2 °F' du source."
+
+      - name: dew_point_f
+        description: "Point de rosée en °F (idem parsing)."
+
+      - name: humidity_pct
+        description: "Humidité relative en pourcentage."
+
+      - name: pressure_inhg
+        description: "Pression atmosphérique en pouces de mercure (inHg)."
+
+      - name: wind_direction_cardinal
+        description: >
+          Direction du vent en cardinal (16 points : N, NNE, NE, ..., NNW).
+          ⚠️ WU mélange deux formats : les abréviations cardinales courtes
+          ET les noms anglais complets pour les 4 directions principales
+          (North/East/South/West). Les deux variantes sont acceptées.
+          Converti en degrés dans intermediate via la macro cardinal_to_degrees.
+        data_tests:
+          - accepted_values:
+              values: ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+                       'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW',
+                       'North', 'East', 'South', 'West']
+              config:
+                severity: warn
+
+      - name: wind_speed_mph
+        description: "Vitesse moyenne du vent en miles per hour."
+
+      - name: wind_gust_mph
+        description: "Vitesse de rafale en miles per hour."
+
+      - name: precip_rate_inh
+        description: "Taux de précipitation instantané en pouces par heure (in/h)."
+
+      - name: precip_accum_in
+        description: "Cumul de précipitations en pouces depuis le début de la journée WU."
+
+      - name: uv_index
+        description: "Indice UV (échelle OMS de 0 à 11+)."
+
+      - name: solar_wm2
+        description: "Rayonnement solaire en W/m²."
+
+
+  # ============================================================
+  # 4) stg_wu__ichtegem - station IICHTE19 (Belgique)
+  # ============================================================
+  - name: stg_wu__ichtegem
+    description: >
+      Staging des observations Weather Underground pour la station IICHTE19
+      (WeerstationBS, Ichtegem, BE, 51.092°N 2.999°E). ~1 899 lignes.
+      Structure strictement identique à stg_wu__la_madeleine (mêmes unités
+      impériales, même fuseau horaire Europe/Brussels = Europe/Paris).
+
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - station_id
+            - observation_ts_local
+
+    columns:
+      - name: station_id
+        description: "Identifiant Weather Underground (constant 'IICHTE19' pour ce staging)."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['IICHTE19']
+
+      - name: observation_ts_local
+        description: "Timestamp en heure locale Europe/Brussels (= Europe/Paris pour notre fenêtre temporelle)."
+        data_tests:
+          - not_null
+
+      - name: temperature_f
+        description: "Température en degrés Fahrenheit."
+
+      - name: dew_point_f
+        description: "Point de rosée en °F."
+
+      - name: humidity_pct
+        description: "Humidité relative en pourcentage."
+
+      - name: pressure_inhg
+        description: "Pression atmosphérique en pouces de mercure (inHg)."
+
+      - name: wind_direction_cardinal
+        description: >
+          Direction du vent en cardinal (16 points : N, NNE, NE, ..., NNW).
+          ⚠️ WU mélange deux formats : les abréviations cardinales courtes
+          ET les noms anglais complets pour les 4 directions principales
+          (North/East/South/West). Les deux variantes sont acceptées.
+          NULL accepté pour les périodes de vent nul.
+        data_tests:
+          - accepted_values:
+              values: ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+                       'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW',
+                       'North', 'East', 'South', 'West']
+              config:
+                severity: warn
+
+      - name: wind_speed_mph
+        description: "Vitesse moyenne du vent en miles per hour."
+
+      - name: wind_gust_mph
+        description: "Vitesse de rafale en miles per hour."
+
+      - name: precip_rate_inh
+        description: "Taux de précipitation instantané en in/h."
+
+      - name: precip_accum_in
+        description: "Cumul de précipitations en pouces."
+
+      - name: uv_index
+        description: "Indice UV."
+
+      - name: solar_wm2
+        description: "Rayonnement solaire en W/m²."

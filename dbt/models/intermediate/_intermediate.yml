@@ -1,0 +1,262 @@
+# ============================================================
+# Tests + documentation des modèles INTERMEDIATE
+# ============================================================
+# Rôle des tests à ce niveau : valider que les TRANSFORMATIONS et
+# UNIFICATIONS ont préservé les invariants attendus.
+#
+# Ce qu'on teste ici :
+#   * Unicité des clés composites APRÈS les UNION ALL
+#   * Énumérations métier après harmonisation (source_network, station_class)
+#   * Présence des identifiants après alignement de schéma
+#
+# Ce qu'on NE teste PAS ici (déjà en marts) :
+#   * Plages physiques des mesures (température, pression, etc.)
+#   * Relations entre dim et fact (faites en marts)
+
+version: 2
+
+models:
+
+  # ============================================================
+  # 1) int_infoclimat__observations
+  # ============================================================
+  - name: int_infoclimat__observations
+    description: >
+      Couche intermediate des observations InfoClimat. AUCUNE conversion d'unités
+      (déjà en SI dans le source), AUCUNE conversion de timezone (déjà en UTC).
+      Le seul rôle est d'ALIGNER LE SCHÉMA sur celui des modèles int_wu__* :
+      ajouter source_network='infoclimat', mettre à NULL les colonnes WU-only.
+
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - station_id
+            - observation_ts_utc
+
+    columns:
+      - name: station_id
+        description: "Identifiant de la station InfoClimat."
+        data_tests:
+          - not_null
+
+      - name: source_network
+        description: "Discriminant de provenance. Constant 'infoclimat' pour ce modèle."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['infoclimat']
+
+      - name: observation_ts_utc
+        description: "Timestamp UTC de l'observation."
+        data_tests:
+          - not_null
+
+      - name: precip_rate_mmh
+        description: "Mis à NULL dans ce modèle (WU-only). Aligné pour le UNION."
+
+      - name: precip_accum_mm
+        description: "Mis à NULL dans ce modèle (WU-only)."
+
+      - name: uv_index
+        description: "Mis à NULL dans ce modèle (WU-only)."
+
+      - name: solar_wm2
+        description: "Mis à NULL dans ce modèle (WU-only)."
+
+
+  # ============================================================
+  # 2) int_wu__la_madeleine
+  # ============================================================
+  - name: int_wu__la_madeleine
+    description: >
+      Couche intermediate pour la station WU ILAMAD25. Convertit les unités
+      impériales en SI (°F→°C, mph→km/h, inHg→hPa, in→mm) et le timestamp
+      local Europe/Paris en UTC. La direction cardinale est convertie en
+      degrés via la macro cardinal_to_degrees.
+
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - station_id
+            - observation_ts_utc
+
+    columns:
+      - name: station_id
+        description: "Identifiant de la station ('ILAMAD25')."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['ILAMAD25']
+
+      - name: source_network
+        description: "Discriminant de provenance. Constant 'weather_underground'."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['weather_underground']
+
+      - name: observation_ts_utc
+        description: "Timestamp UTC obtenu en convertissant Europe/Paris (CET/CEST automatique)."
+        data_tests:
+          - not_null
+
+      - name: wind_direction_deg
+        description: "Direction du vent en degrés (0-360), convertie depuis la valeur cardinale."
+
+      - name: visibility_m
+        description: "Mis à NULL dans ce modèle (InfoClimat-only). Aligné pour le UNION."
+
+      - name: precip_1h_mm
+        description: "Mis à NULL dans ce modèle (InfoClimat-only)."
+
+      - name: precip_3h_mm
+        description: "Mis à NULL dans ce modèle (InfoClimat-only)."
+
+      - name: snow_depth_cm
+        description: "Mis à NULL dans ce modèle (InfoClimat-only)."
+
+      - name: cloud_cover
+        description: "Mis à NULL dans ce modèle (InfoClimat-only)."
+
+      - name: weather_code_omm
+        description: "Mis à NULL dans ce modèle (InfoClimat-only)."
+
+
+  # ============================================================
+  # 3) int_wu__ichtegem
+  # ============================================================
+  - name: int_wu__ichtegem
+    description: >
+      Couche intermediate pour la station WU IICHTE19 (Ichtegem, BE).
+      Strictement identique en structure à int_wu__la_madeleine.
+
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - station_id
+            - observation_ts_utc
+
+    columns:
+      - name: station_id
+        description: "Identifiant de la station ('IICHTE19')."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['IICHTE19']
+
+      - name: source_network
+        description: "Discriminant de provenance. Constant 'weather_underground'."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['weather_underground']
+
+      - name: observation_ts_utc
+        description: "Timestamp UTC."
+        data_tests:
+          - not_null
+
+      - name: wind_direction_deg
+        description: "Direction du vent en degrés (0-360)."
+
+
+  # ============================================================
+  # 4) int_observations_unified - LE MODÈLE D'UNIFICATION
+  # ============================================================
+  - name: int_observations_unified
+    description: >
+      Modèle d'unification : empile les 3 sources intermediate harmonisées
+      via UNION ALL. ~4 950 lignes pour 6 stations. C'est ce modèle qui
+      alimente fact_observation_meteo. Le test d'unicité composite est
+      CRITIQUE : si deux sources avaient produit la même observation,
+      la fact serait corrompue.
+
+    data_tests:
+      # LE test qui valide tout le travail d'unification.
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - station_id
+            - observation_ts_utc
+
+    columns:
+      - name: station_id
+        description: "Identifiant de la station (espace de noms partagé entre InfoClimat et WU)."
+        data_tests:
+          - not_null
+
+      - name: source_network
+        description: "Discriminant de provenance, indispensable pour distinguer deux stations qui auraient le même station_id."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['infoclimat', 'weather_underground']
+
+      - name: observation_ts_utc
+        description: "Timestamp UTC unifié."
+        data_tests:
+          - not_null
+
+
+  # ============================================================
+  # 5) int_stations_unified
+  # ============================================================
+  - name: int_stations_unified
+    description: >
+      Référentiel unifié des 6 stations : 4 InfoClimat (pro) + 2 WU (amateurs).
+      Alimente dim_weather_stations en marts. Toute station WU est 'amateur',
+      toute station InfoClimat est 'professional' (les sous-types synop/static
+      restent des classifications d'instrumentation, pas de qualité).
+
+    data_tests:
+      # Clé naturelle composite : (station_id, source_network) doit être unique
+      # car deux réseaux différents pourraient théoriquement avoir le même
+      # station_id (peu probable en pratique, mais c'est notre garantie).
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns:
+            - station_id
+            - source_network
+
+    columns:
+      - name: station_id
+        description: "Identifiant de la station chez son réseau d'origine."
+        data_tests:
+          - not_null
+
+      - name: source_network
+        description: "Réseau de provenance."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['infoclimat', 'weather_underground']
+
+      - name: station_name
+        description: "Nom usuel de la station."
+        data_tests:
+          - not_null
+
+      - name: station_class
+        description: "Classification métier de la station."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['professional', 'amateur']
+
+      - name: station_type
+        description: "Sous-type InfoClimat ('synop' / 'static'). NULL pour les stations WU."
+
+      - name: latitude
+        description: "Latitude en degrés décimaux."
+        data_tests:
+          - not_null
+
+      - name: longitude
+        description: "Longitude en degrés décimaux."
+        data_tests:
+          - not_null
+
+      - name: country
+        description: "Code pays ISO 3166-1 alpha-2."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['FR', 'BE']
