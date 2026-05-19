@@ -15,11 +15,11 @@ modèles de prévision de demande d'électricité de l'équipe Data Science.
 | 1 — Ingestion Airbyte | 3 sources → 3 tables raw | ✅ |
 | 2 — Transformations DBT | Star schema (staging → intermediate → marts) | ✅ |
 | 3 — Optimisation index | 8 index sur la couche marts | ✅ |
-| 4 — Tests qualité + doc | Tests DBT + lineage + doc auto-générée | ⏳ |
-| 5 — Déploiement AWS | RDS + ECS + CloudWatch | ⏳ |
+| 4 — Tests qualité + doc | Tests DBT + lineage + doc auto-générée | ✅ |
+| 5 — Déploiement AWS | RDS + ECS + CloudWatch | ✅ |
 | 6 — Soutenance | Slides + démo | ⏳ |
 
-## 🏗️ Architecture
+## 🏗️ Architecture locale
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
@@ -42,6 +42,41 @@ modèles de prévision de demande d'électricité de l'équipe Data Science.
 │                              │   Transformations + tests + doc │   │
 │                              └─────────────────────────────────┘   │
 └────────────────────────────────────────────────────────────────────┘
+```
+
+## ☁️ Architecture AWS (production)
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                              AWS Cloud                                  │
+│                                                                         │
+│  ┌────────────────┐   ┌──────────────────┐   ┌──────────────────────┐   │
+│  │ Sources        │   │  Airbyte         │   │  Amazon RDS          │   │
+│  │  • InfoClimat  ├──►│  (EC2/ECS)       ├──►│  PostgreSQL 16       │   │
+│  │  • WU Excel    │   │                  │   │  greencoop_warehouse │   │
+│  └────────────────┘   └──────────────────┘   └──────────┬───────────┘   │
+│                                                         │               │
+│                              ┌──────────────────────────┴───────────┐   │
+│                              │  Schémas :                           │   │
+│                              │   raw → staging → intermediate       │   │
+│                              │     → marts (dim + fact)             │   │
+│                              └──────────────────▲───────────────────┘   │
+│                                                 │                       │
+│  ┌──────────────────────────────────────────────┴───────────────────┐   │
+│  │  Amazon ECS Fargate (scheduled task — toutes les heures)         │   │
+│  │                                                                   │   │
+│  │  ┌─────────────────────────────────────────────────────────────┐ │   │
+│  │  │  Conteneur greencoop-dbt                                    │ │   │
+│  │  │  Image : ECR → 329437500500.dkr.ecr.eu-west-3.amazonaws.com │ │   │
+│  │  │  dbt build (run + test) → 133/133 PASS                      │ │   │
+│  │  └─────────────────────────────────────────────────────────────┘ │   │
+│  └───────────────────────────────────────────────────────────────────┘   │
+│                                                                         │
+│  ┌───────────────────────────────────┐                                  │
+│  │  Amazon CloudWatch                │                                  │
+│  │  Logs : /ecs/greencoop-dbt-task   │                                  │
+│  └───────────────────────────────────┘                                  │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 Le modèle dimensionnel final dans `marts` :
@@ -84,10 +119,12 @@ greencoop-data-platform/
 │       └── 01_init_schemas.sql # Schémas raw/staging/intermediate/marts + rôles
 │
 └── dbt/
+    ├── Dockerfile              # Image Docker DBT pour déploiement ECS
     ├── dbt_project.yml         # Config du projet DBT
-    ├── profiles.yml            # Connexion DBT → warehouse local
+    ├── profiles.yml            # Connexion DBT → warehouse (env vars)
     ├── packages.yml            # Dépendance dbt_utils
     ├── package-lock.yml
+    ├── requirements.txt        # Dépendances DBT uniquement (pour Docker)
     │
     ├── models/
     │   ├── staging/            # 4 modèles : 1 source = 1 modèle, nettoyage minimal
@@ -112,6 +149,12 @@ greencoop-data-platform/
     ├── seeds/
     │   ├── _seeds.yml
     │   └── wu_stations_metadata.csv     # Métadonnées des 2 stations WU
+    │
+    ├── tests/                  # Tests métier custom
+    │   ├── assert_dew_point_lte_temperature.sql
+    │   ├── assert_id_station_consistency.sql
+    │   ├── assert_no_future_observations.sql
+    │   └── assert_wind_gust_gte_wind_speed.sql
     │
     └── macros/
         ├── cardinal_to_degrees.sql      # Conversion 'NNW' → 337.5°
@@ -195,273 +238,69 @@ Sortie attendue :
 
 ### B.1 — Installer abctl
 
-**Linux / macOS (script d'install) :**
-
-```bash
-curl -LsfS https://get.airbyte.com | bash -
-abctl version
+```powershell
+# Windows (PowerShell admin)
+winget install Airbyte.abctl
 ```
 
-**macOS (Homebrew) :**
-
-```bash
-brew tap airbytehq/tap
-brew install abctl
-abctl version
-```
-
-**Windows :** télécharger la release depuis <https://github.com/airbytehq/abctl/releases>,
-extraire le zip, ajouter le dossier au `PATH`.
-
-### B.2 — Lancer Airbyte
-
-```bash
-abctl local install
-# Sur machine modeste (< 4 CPU ou < 8 GB RAM) : abctl local install --low-resource-mode
-```
-
-⏱ La première installation peut prendre **15-30 min**. C'est normal.
-
-### B.3 — Accéder à l'interface
-
-```bash
-abctl local credentials    # Affiche email/password générés
-```
-
-- Ouvrir <http://localhost:8000>
-- Saisir les credentials affichés
-- Renseigner email + nom d'organisation au premier login → "Get Started"
-
-### B.4 — Configurer la destination PostgreSQL
-
-Sur l'UI Airbyte, créer la destination qui sera réutilisée par les 3 connections :
-
-| Champ | Valeur |
-|---|---|
-| Host | `host.docker.internal` *(et **pas** `localhost`)* |
-| Port | `5432` |
-| DB Name | `greencoop_warehouse` |
-| Default Schema | `raw` |
-| User | `airbyte` |
-| Password | `airbyte_dev_pwd` *(cf. `.env`)* |
-
-Cliquer sur **Test** → "All connection tests passed!" ✅
-
-> 🐧 **Linux uniquement** : `host.docker.internal` n'est pas résolu par défaut. Récupérer
-> l'IP de l'hôte vue depuis le conteneur kind avec :
-> `docker network inspect bridge | grep Gateway` → utiliser cette IP.
-
----
-
-## C) DBT — Environnement Python
-
-### C.1 — Créer le venv et installer dbt-postgres
-
-```bash
-cd greencoop-data-platform
-python3 -m venv .venv
-source .venv/bin/activate          # Linux/macOS
-# .venv\Scripts\activate            # Windows PowerShell
-
-pip install --upgrade pip
-pip install -r requirements.txt
-dbt --version
-```
-
-Sortie attendue :
-
-```
-Core:
-  - installed: 1.8.x
-Plugins:
-  - postgres: 1.8.x
-```
-
-### C.2 — Configurer DBT pour utiliser le `profiles.yml` du repo
-
-Par défaut DBT cherche `profiles.yml` dans `~/.dbt/`. On préfère le garder dans le repo
-(versionné, sans secret car le mot de passe est lu depuis `DBT_PASSWORD`). Deux options :
-
-```bash
-# Option A : précier le dossier à chaque commande
-cd dbt
-dbt debug --profiles-dir .
-
-# Option B (recommandée) : exporter la variable d'env une fois par session
-export DBT_PROFILES_DIR=./dbt    # Linux/macOS
-# $env:DBT_PROFILES_DIR="./dbt"  # Windows PowerShell
-cd dbt
-dbt debug
-```
-
-### C.3 — Charger le mot de passe DBT depuis `.env`
-
-DBT lit le mot de passe via `env_var('DBT_PASSWORD')` dans `profiles.yml`. Il faut donc
-exporter cette variable avant de lancer `dbt` :
+### B.2 — Démarrer Airbyte
 
 ```powershell
-# Windows PowerShell — à faire à chaque nouvelle session
-Get-Content .env | ForEach-Object {
-    if ($_ -match '^([^=]+)=(.*)$') {
-        [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
-    }
-}
+abctl local install
 ```
 
-```bash
-# Linux/macOS — équivalent
-export $(grep -v '^#' .env | xargs)
+### B.3 — Récupérer les credentials
+
+```powershell
+abctl local credentials
+# → Email + mot de passe pour l'UI
 ```
 
-### C.4 — Installer les packages DBT et tester la connexion
+### B.4 — Accéder à l'UI
 
-```bash
-cd dbt
-dbt deps              # Installe dbt_utils dans dbt_packages/
-dbt debug             # Tout doit être "OK"
-```
-
-Sortie attendue :
-
-```
-Connection test: [OK connection ok]
-All checks passed!
-```
+Ouvrir <http://localhost:8000>
 
 ---
 
 # Étape 1 — Ingestion Airbyte
 
-Trois sources de données arrivent dans le schéma `raw` du warehouse :
+## C) Pré-traitement des fichiers Excel WU
 
-| Source | Format | Volume | Table cible |
-|---|---|---|---|
-| InfoClimat (4 stations Hauts-de-France) | JSON | 1 ligne (JSONB) contenant ~1 143 observations | `raw.raw_infoclimat` |
-| Weather Underground - La Madeleine (FR) | Excel | ~1 908 lignes | `raw.raw_madeleine` |
-| Weather Underground - Ichtegem (BE) | Excel | ~1 899 lignes | `raw.raw_ichtegem` |
-
-## D.1 — Pré-traitement des fichiers Excel Weather Underground
-
-Les fichiers WU originaux ont une structure tordue : **chaque journée est sur un onglet
-séparé**, et le nom de l'onglet (`011024`, `021024`, ...) encode la date sous forme
-`ddmmyy`. Le connecteur Airbyte File Source ne lit que le **premier onglet**, ce qui
-perdrait 99 % des données.
-
-Le script `scripts/consolidate_wu.py` règle le problème en amont (adaptateur de format,
-**pas** une transformation métier) :
-
-1. Lit chaque onglet du `.xlsx`
-2. Convertit le nom de l'onglet en date (`011024` → `2024-10-01`)
-3. Injecte cette date comme première colonne `Date` de chaque ligne
-4. Écrit le tout dans un fichier mono-onglet `WU_<nom>_consolidated.xlsx`
+Les fichiers Weather Underground ont une date encodée en **nom d'onglet** (format `ddmmyy`)
+plutôt qu'en colonne — Airbyte ne sait pas gérer plusieurs onglets. Un script de
+consolidation extrait la date depuis le nom de l'onglet, l'ajoute comme colonne `Date`,
+et produit un fichier mono-onglet.
 
 ```bash
-# Exécuter le pré-traitement (à refaire si les fichiers sources changent)
 python scripts/consolidate_wu.py
+# Produit : data/WU_Ichtegem_consolidated.xlsx
+#           data/WU_LaMadeleine_consolidated.xlsx
 ```
 
-Sortie attendue :
+> ℹ️ **Justification ELT** : cette étape est une *adaptation de format* pour contourner
+> une limitation du connecteur Airbyte (pas de support multi-onglets). Ce n'est pas une
+> transformation métier — toute la logique business reste dans DBT.
 
-```
-=== Consolidation de WeatherUndergroundLaMadeleineFR.xlsx ===
-   ✓ Onglet '011024' (2024-10-01) traité
-   ✓ Onglet '021024' (2024-10-02) traité
-   ...
-   → 1908 lignes consolidées dans WU_LaMadeleine_consolidated.xlsx
-```
+## D) Configuration des sources Airbyte
 
-## D.2 — Pousser les fichiers consolidés sur GitHub
+3 sources configurées, toutes en mode **Full Refresh / Overwrite**, sync **horaire** :
 
-Airbyte File Source ne peut pas lire des fichiers locaux sur Windows (le flag
-`abctl --volume` est incompatible avec les chemins Windows). On contourne en exposant
-les fichiers via **GitHub raw URLs** :
+| Source | Type | URL/Chemin |
+|---|---|---|
+| InfoClimat | File (JSON) | GitHub raw URL |
+| WU La Madeleine | File (Excel) | GitHub raw URL |
+| WU Ichtegem | File (Excel) | GitHub raw URL |
 
-```bash
-git add data/WU_*_consolidated.xlsx data/station_infoclimat.json
-git commit -m "data: add WU consolidated files and InfoClimat snapshot"
-git push
-```
+Destination : PostgreSQL `greencoop_warehouse`, schéma `raw`.
 
-Les URLs deviennent (à adapter à ton fork) :
-
-- `https://raw.githubusercontent.com/<user>/<repo>/main/data/WU_LaMadeleine_consolidated.xlsx`
-- `https://raw.githubusercontent.com/<user>/<repo>/main/data/WU_Ichtegem_consolidated.xlsx`
-- `https://raw.githubusercontent.com/<user>/<repo>/main/data/station_infoclimat.json`
-
-## D.3 — Configurer les 3 sources Airbyte
-
-Pour chaque source, sur l'UI Airbyte → **Sources** → **+ New source** → "File" :
-
-### Source 1 : InfoClimat (JSON)
-
-| Champ | Valeur |
-|---|---|
-| Source name | `InfoClimat` |
-| Dataset name | `raw_infoclimat` |
-| File format | `json` |
-| Storage provider | `HTTPS` |
-| URL | URL raw du `station_infoclimat.json` |
-
-### Source 2 : WU La Madeleine (Excel)
-
-| Champ | Valeur |
-|---|---|
-| Source name | `WU La Madeleine` |
-| Dataset name | `raw_madeleine` |
-| File format | `excel` |
-| URL | URL raw du `WU_LaMadeleine_consolidated.xlsx` |
-
-### Source 3 : WU Ichtegem (Excel)
-
-| Champ | Valeur |
-|---|---|
-| Source name | `WU Ichtegem` |
-| Dataset name | `raw_ichtegem` |
-| File format | `excel` |
-| URL | URL raw du `WU_Ichtegem_consolidated.xlsx` |
-
-## D.4 — Créer les 3 connections et lancer la première sync
-
-Pour chaque source, créer une **Connection** vers la destination PostgreSQL :
-
-- **Replication frequency** : `Manual` (en production : toutes les 30 min)
-- **Sync mode** : `Full Refresh - Overwrite` (les fichiers ne changent pas, c'est suffisant)
-- **Destination namespace** : `raw`
-
-Lancer la sync (**Sync now**) sur chaque connection → 3 tables apparaissent dans
-`raw.*`.
-
-## D.5 — Vérifier les tables raw
-
-```sql
--- Dans pgAdmin ou via psql
-\dt raw.*
-
-SELECT count(*) FROM raw.raw_infoclimat;   -- 1 (JSONB)
-SELECT count(*) FROM raw.raw_madeleine;    -- ~1908
-SELECT count(*) FROM raw.raw_ichtegem;     -- ~1899
-```
+Tables créées :
+- `raw.raw_infoclimat` — 1 ligne (JSONB, 4 stations)
+- `raw.raw_madeleine` — ~1 908 lignes
+- `raw.raw_ichtegem` — ~1 899 lignes
 
 ---
 
-# Étape 2 — Transformations DBT (star schema)
-
-Le projet DBT suit l'architecture en 3 couches standard. **Toute la logique métier
-réside dans les couches staging et intermediate** ; les tables `marts` sont les
-livrables consommables par les Data Scientists.
-
-```
-raw (Airbyte)
-   │
-   ▼ stg_*  (4 vues, nettoyage minimal, 1 source = 1 modèle)
-staging
-   │
-   ▼ int_*  (5 vues, conversions, jointures, UNION ALL)
-intermediate
-   │
-   ▼ dim_*, fact_*  (3 tables matérialisées avec index)
-marts
-```
+# Étape 2 — Transformations DBT
 
 ## E.1 — Couche staging (4 vues)
 
@@ -565,9 +404,89 @@ Mesures réelles avec `EXPLAIN (ANALYZE, BUFFERS)` sur 3 exécutions, meilleur t
 | Fenêtre temporelle 2h, toutes stations | 0.72 ms | 0.13 ms | **× 5** |
 | Agrégation globale par station (Hash Join préservé) | 4.80 ms | 3.57 ms | × 1.4 |
 
-À noter : Postgres choisit intelligemment d'utiliser ou non un index selon la
-sélectivité de la requête. Sur les agrégations globales, il préfère un `Hash Join` (qui
-n'utilise pas les index FK) — c'est mathématiquement optimal à ce volume.
+---
+
+# Étape 4 — Tests qualité et documentation
+
+## G.1 — Tests génériques DBT (120 tests)
+
+Déclarés en YAML sur chaque couche (`_staging.yml`, `_intermediate.yml`, `_marts.yml`) :
+`unique`, `not_null`, `relationships`, `accepted_values`, `dbt_utils.unique_combination_of_columns`,
+`dbt_utils.expression_is_true`.
+
+## G.2 — Tests métier custom (4 tests)
+
+| Test | Règle |
+|---|---|
+| `assert_no_future_observations` | Aucune observation postérieure à NOW() |
+| `assert_wind_gust_gte_wind_speed` | Rafale ≥ vitesse vent |
+| `assert_dew_point_lte_temperature` | Point de rosée ≤ température |
+| `assert_id_station_consistency` | IDs stations cohérents entre raw et marts |
+
+## G.3 — Résultats
+
+```
+PASS=133  WARN=0  ERROR=0  SKIP=0  TOTAL=133
+```
+
+## G.4 — Documentation DBT
+
+```bash
+cd dbt
+dbt docs generate    # Génère target/catalog.json + manifest.json
+dbt docs serve       # UI interactive sur http://localhost:8080
+# → lineage graph interactif, descriptions des modèles et colonnes
+```
+
+---
+
+# Étape 5 — Déploiement AWS
+
+## H.1 — Amazon RDS (PostgreSQL)
+
+- Instance : `db.t3.micro` — région `eu-west-3` (Paris)
+- Base : `greencoop_warehouse`
+- Endpoint : `greencoop-db.cpqs0ai6cdtm.eu-west-3.rds.amazonaws.com`
+- Sauvegardes automatiques : **activées, rétention 7 jours**
+- Credentials : gérés via AWS Secrets Manager
+
+## H.2 — Amazon ECR
+
+Repo privé `greencoop-dbt` pour stocker l'image Docker DBT.
+
+```powershell
+# Authentification Docker → ECR
+aws ecr get-login-password --region eu-west-3 | docker login --username AWS --password-stdin 329437500500.dkr.ecr.eu-west-3.amazonaws.com
+
+# Build de l'image (depuis dbt/)
+docker build -t greencoop-dbt .
+
+# Tag + push
+docker tag greencoop-dbt:latest 329437500500.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
+docker push 329437500500.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
+```
+
+## H.3 — Amazon ECS Fargate
+
+- Cluster : `greencoop-cluster`
+- Task Definition : `greencoop-dbt-task` (0.5 vCPU, 1 GB RAM)
+- Variables d'environnement injectées : `DBT_HOST`, `DBT_USER`, `DBT_PASSWORD`
+- Tâche planifiée : `greencoop-dbt-daily` — **toutes les heures** (`rate(1 hour)`)
+
+Délai de mise à disposition des données : **≤ 1 heure** après chaque sync Airbyte.
+
+## H.4 — Amazon CloudWatch
+
+Logs centralisés dans le groupe `/ecs/greencoop-dbt-task`.
+Accessible via AWS Console → CloudWatch → Log groups.
+
+## H.5 — Permissions RDS requises pour le rôle `dbt`
+
+```sql
+GRANT USAGE ON SCHEMA raw TO dbt;
+GRANT SELECT ON ALL TABLES IN SCHEMA raw TO dbt;
+ALTER DEFAULT PRIVILEGES IN SCHEMA raw GRANT SELECT ON TABLES TO dbt;
+```
 
 ---
 
@@ -598,6 +517,18 @@ n'utilise pas les index FK) — c'est mathématiquement optimal à ce volume.
 - [ ] `dbt run --select marts --full-refresh` recrée les tables avec leurs index
 - [ ] `SELECT count(*) FROM pg_indexes WHERE schemaname = 'marts'` → 8
 
+**Étape 4**
+- [ ] `dbt build` → `PASS=133 WARN=0 ERROR=0`
+- [ ] `dbt docs generate && dbt docs serve` → lineage visible sur localhost:8080
+
+**Étape 5**
+- [ ] RDS accessible depuis pgAdmin
+- [ ] 3 tables RAW peuplées sur RDS (1 / 1908 / 1899 lignes)
+- [ ] Image Docker pushée sur ECR
+- [ ] Tâche ECS planifiée active (`rate(1 hour)`)
+- [ ] `dbt build` ECS → `PASS=133` dans CloudWatch
+- [ ] Sauvegardes RDS activées (7 jours)
+
 ---
 
 ## 🛠 Pièges fréquents rencontrés
@@ -612,13 +543,16 @@ n'utilise pas les index FK) — c'est mathématiquement optimal à ce volume.
 | `dbt debug` → `Could not find profile` | Lancé depuis le mauvais dossier OU `DBT_PROFILES_DIR` non défini | Se placer dans `dbt/` et utiliser `--profiles-dir .` ou exporter `DBT_PROFILES_DIR=./dbt` |
 | Erreurs SQL avec `column "Date" does not exist` | Airbyte préserve la casse mixte des colonnes Excel | Citer les colonnes avec `"..."` dans le SQL staging |
 | Excel WU pré-traité a 1 onglet mais 0 ligne | Le script lit le premier onglet uniquement et écrase | Vérifier que `wb_dst.active` est bien renommé/vide avant d'écrire |
+| ECS `permission denied for table raw_*` | Le rôle `dbt` n'a pas SELECT sur le schéma `raw` dans RDS | `GRANT USAGE ON SCHEMA raw TO dbt; GRANT SELECT ON ALL TABLES IN SCHEMA raw TO dbt;` |
+| `Dockerfile` ignoré par Docker build sur Windows | Windows crée `Dockerfile.txt` par défaut | `Rename-Item Dockerfile.txt Dockerfile` dans PowerShell |
+| Cluster ECS : erreur `Unable to assume the service linked role` | Premier usage d'ECS sur le compte, rôle IAM absent | `aws iam create-service-linked-role --aws-service-name ecs.amazonaws.com` |
 
 ---
 
 ## 🧹 Commandes utiles
 
 ```bash
-# --- Docker / Postgres
+# --- Docker / Postgres (local)
 docker compose stop                    # garde les données
 docker compose down                    # supprime les conteneurs (garde le volume)
 docker compose down -v                 # ⚠️ supprime aussi les données
@@ -637,24 +571,20 @@ dbt run --select stg_wu__la_madeleine  # un seul modèle
 dbt run --select staging               # toute une couche (staging/intermediate/marts)
 dbt run --select +marts                # marts ET tout ce dont elle dépend
 dbt run --full-refresh                 # force le DROP + CREATE des tables
+dbt build                              # run + test en une commande
 dbt docs generate && dbt docs serve    # doc + lineage interactif (port 8080)
 dbt clean                              # supprime target/ et dbt_packages/
+
+# --- Docker / ECR (AWS)
+aws ecr get-login-password --region eu-west-3 | docker login --username AWS --password-stdin 329437500500.dkr.ecr.eu-west-3.amazonaws.com
+docker build -t greencoop-dbt .
+docker tag greencoop-dbt:latest 329437500500.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
+docker push 329437500500.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
 ```
 
 ---
 
 ## ➡️ Prochaines étapes
-
-**Étape 4 — Tests qualité + documentation**
-Tests génériques DBT (`unique`, `not_null`, `relationships`, `accepted_values`) déclarés
-en YAML sur chaque modèle marts. Ajout de tests métier custom (températures dans une
-plage réaliste, timestamps non futurs, etc.). Génération de la doc DBT et du lineage
-graphique avec `dbt docs generate && dbt docs serve`.
-
-**Étape 5 — Déploiement AWS**
-Migration de la base PostgreSQL vers Amazon RDS, déploiement d'Airbyte sur EC2/ECS,
-orchestration des transformations DBT via des tâches ECS planifiées, monitoring et logs
-centralisés dans CloudWatch.
 
 **Étape 6 — Soutenance**
 Support de présentation (15 min + questions), schéma dimensionnel, lineage DBT,
