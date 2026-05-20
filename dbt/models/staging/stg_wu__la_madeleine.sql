@@ -69,8 +69,8 @@ cleaned as (
         _airbyte_raw_id,
         _airbyte_extracted_at
 
-    from deduplicated
+    from deduplicated where rn = 1 --- Garder uniquement la ligne la plus récente par (Date, Time)
 
 )
 
-select * from cleaned where rn = 1
+select * from cleaned
