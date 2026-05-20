@@ -30,21 +30,32 @@ with source as (
 
 ),
 
+filtered as (
+
+    select *,
+        row_number() over (
+            order by _airbyte_extracted_at desc
+        ) as rn
+    from source
+
+),
+
 -- Étape 1 : exploser le dict {station_id: [obs, ...]} en (key, value)
 station_groups as (
 
     select
         kv.key                              as station_id,
         kv.value                            as observations_array,
-        source._airbyte_raw_id,
-        source._airbyte_extracted_at
-    from source,
-         jsonb_each(source.hourly) as kv
+        filtered._airbyte_raw_id,
+        filtered._airbyte_extracted_at
+    from filtered,
+         jsonb_each(filtered.hourly) as kv
 
     -- Filtrer les clés "techniques" qui ne sont PAS des station_id.
     -- InfoClimat utilise '_params' pour décrire les paramètres de la requête.
     -- On échappe le '_' (caractère spécial dans LIKE) avec un backslash.
     where kv.key not like '\_%'
+    and filtered.rn = 1
 
 ),
 

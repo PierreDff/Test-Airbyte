@@ -26,6 +26,15 @@ with source as (
 
 ),
 
+deduplicated as (
+    select *,
+        row_number() over (
+            partition by "Date", "Time"
+            order by _airbyte_extracted_at desc
+        ) as rn
+    from source
+),
+
 cleaned as (
 
     select
@@ -60,8 +69,8 @@ cleaned as (
         _airbyte_raw_id,
         _airbyte_extracted_at
 
-    from source
+    from deduplicated
 
 )
 
-select * from cleaned
+select * from cleaned where rn = 1

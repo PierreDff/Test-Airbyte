@@ -27,6 +27,16 @@ with source as (
 
 ),
 
+filtered as (
+
+    select *,
+        row_number() over (
+            order by _airbyte_extracted_at desc
+        ) as rn
+    from source
+
+),
+
 exploded as (
 
     -- jsonb_array_elements explose l'array en 1 ligne par élément.
@@ -34,10 +44,11 @@ exploded as (
     -- on génère des lignes EN FONCTION de la ligne source.
     select
         s.station_json,
-        source._airbyte_raw_id,
-        source._airbyte_extracted_at
-    from source,
-         jsonb_array_elements(source.stations) as s(station_json)
+        filtered._airbyte_raw_id,
+        filtered._airbyte_extracted_at
+    from filtered,
+         jsonb_array_elements(filtered.stations) as s(station_json)
+    where filtered.rn = 1
 
 ),
 
