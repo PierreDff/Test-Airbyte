@@ -17,7 +17,6 @@ modèles de prévision de demande d'électricité de l'équipe Data Science.
 | 3 — Optimisation index | 8 index sur la couche marts | ✅ |
 | 4 — Tests qualité + doc | Tests DBT + lineage + doc auto-générée | ✅ |
 | 5 — Déploiement AWS | RDS + ECS + CloudWatch | ✅ |
-| 6 — Soutenance | Slides + démo | ⏳ |
 
 ## 🏗️ Architecture locale
 
@@ -488,6 +487,51 @@ GRANT SELECT ON ALL TABLES IN SCHEMA raw TO dbt;
 ALTER DEFAULT PRIVILEGES IN SCHEMA raw GRANT SELECT ON TABLES TO dbt;
 ```
 
+## H.6 — Se connecter à la plateforme AWS (procédure complète)
+
+> ⚠️ RDS et EC2 doivent être démarrés **avant** d'ouvrir les tunnels SSH.
+
+### 1. Console AWS — démarrer les services
+
+1. **RDS** → Databases → `greencoop-db` → **Start** → attendre statut **Available**
+2. **EC2** → Instances → `greencoop-airbyte` → **Start** → attendre statut **Running** → récupérer ip pour connexion ssh
+3. **ECS** → Clusters → `greencoop-cluster` → Scheduled tasks → `greencoop-dbt-daily` → activer la règle EventBridge
+
+### 2. Terminal 1 — Tunnel Airbyte UI (port 8000)
+
+```powershell
+ssh -i "C:\Users\redho\Documents\projetcode\dataengineer\Projet8\greencoop-key.pem" -L 8000:localhost:8000 ubuntu@ip.EC2.mettre.ici -N
+```
+
+→ Laisser ouvert. Airbyte accessible sur <http://localhost:8000>
+
+### 3. Terminal 2 — Tunnel RDS / pgAdmin (port 5433)
+
+```powershell
+ssh -i "C:\Users\redho\Documents\projetcode\dataengineer\Projet8\greencoop-key.pem" -L 5433:greencoop-db.cpqs0ai6cdtm.eu-west-3.rds.amazonaws.com:5432 ubuntu@ip.EC2.mettre.ici -N
+```
+
+→ Laisser ouvert. Dans pgAdmin : host `localhost`, port `5433`, database `greencoop_warehouse`, user `greencoop`.
+
+> Le port **5433** (et non 5432) évite le conflit avec le PostgreSQL Docker local.
+
+### 4. Terminal 3 — Shell SSH EC2 (commandes kubectl, logs…)
+
+```powershell
+ssh -i "C:\Users\redho\Documents\projetcode\dataengineer\Projet8\greencoop-key.pem" ubuntu@ip.EC2.mettre.ici
+```
+
+### 5. Terminal 4 — DBT docs et lineage (local, indépendant d'AWS)
+
+```powershell
+cd dbt
+.venv\Scripts\activate
+dbt docs generate
+dbt docs serve
+```
+
+→ Lineage interactif sur <http://localhost:8080>
+
 ---
 
 ## ✅ Checklist de validation globale
@@ -583,9 +627,3 @@ docker push 329437500500.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
 ```
 
 ---
-
-## ➡️ Prochaines étapes
-
-**Étape 6 — Soutenance**
-Support de présentation (15 min + questions), schéma dimensionnel, lineage DBT,
-benchmark de qualité et performance, démonstration live du pipeline.
