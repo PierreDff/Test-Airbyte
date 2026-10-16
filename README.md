@@ -66,7 +66,7 @@ modèles de prévision de demande d'électricité de l'équipe Data Science.
 │  │                                                                   │   │
 │  │  ┌─────────────────────────────────────────────────────────────┐ │   │
 │  │  │  Conteneur greencoop-dbt                                    │ │   │
-│  │  │  Image : ECR → 329437500500.dkr.ecr.eu-west-3.amazonaws.com │ │   │
+│  │  │  Image : ECR → <AWS_ACCOUNT_ID>.dkr.ecr.eu-west-3.amazonaws.com │ │   │
 │  │  │  dbt build (run + test) → 133/133 PASS                      │ │   │
 │  │  └─────────────────────────────────────────────────────────────┘ │   │
 │  └───────────────────────────────────────────────────────────────────┘   │
@@ -445,7 +445,7 @@ dbt docs serve       # UI interactive sur http://localhost:8080
 
 - Instance : `db.t3.micro` — région `eu-west-3` (Paris)
 - Base : `greencoop_warehouse`
-- Endpoint : `greencoop-db.cpqs0ai6cdtm.eu-west-3.rds.amazonaws.com`
+- Endpoint : `greencoop-db.<ENDPOINT_RDS>.eu-west-3.rds.amazonaws.com`
 - Sauvegardes automatiques : **activées, rétention 7 jours**
 - Credentials : gérés via AWS Secrets Manager
 
@@ -455,14 +455,14 @@ Repo privé `greencoop-dbt` pour stocker l'image Docker DBT.
 
 ```powershell
 # Authentification Docker → ECR
-aws ecr get-login-password --region eu-west-3 | docker login --username AWS --password-stdin 329437500500.dkr.ecr.eu-west-3.amazonaws.com
+aws ecr get-login-password --region eu-west-3 | docker login --username AWS --password-stdin <AWS_ACCOUNT_ID>.dkr.ecr.eu-west-3.amazonaws.com
 
 # Build de l'image (depuis dbt/)
 docker build -t greencoop-dbt .
 
 # Tag + push
-docker tag greencoop-dbt:latest 329437500500.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
-docker push 329437500500.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
+docker tag greencoop-dbt:latest <AWS_ACCOUNT_ID>.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
+docker push <AWS_ACCOUNT_ID>.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
 ```
 
 ## H.3 — Amazon ECS Fargate
@@ -500,7 +500,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA raw GRANT SELECT ON TABLES TO dbt;
 ### 2. Terminal 1 — Tunnel Airbyte UI (port 8000)
 
 ```powershell
-ssh -i "C:\Users\redho\Documents\projetcode\dataengineer\Projet8\greencoop-key.pem" -L 8000:localhost:8000 ubuntu@ip.EC2.mettre.ici -N
+ssh -i "chemin/vers/greencoop-key.pem" -L 8000:localhost:8000 ubuntu@ip.EC2.mettre.ici -N
 ```
 
 → Laisser ouvert. Airbyte accessible sur <http://localhost:8000>
@@ -508,7 +508,7 @@ ssh -i "C:\Users\redho\Documents\projetcode\dataengineer\Projet8\greencoop-key.p
 ### 3. Terminal 2 — Tunnel RDS / pgAdmin (port 5433)
 
 ```powershell
-ssh -i "C:\Users\redho\Documents\projetcode\dataengineer\Projet8\greencoop-key.pem" -L 5433:greencoop-db.cpqs0ai6cdtm.eu-west-3.rds.amazonaws.com:5432 ubuntu@ip.EC2.mettre.ici -N
+ssh -i "chemin/vers/greencoop-key.pem" -L 5433:greencoop-db.<ENDPOINT_RDS>.eu-west-3.rds.amazonaws.com:5432 ubuntu@ip.EC2.mettre.ici -N
 ```
 
 → Laisser ouvert. Dans pgAdmin : host `localhost`, port `5433`, database `greencoop_warehouse`, user `greencoop`.
@@ -518,7 +518,7 @@ ssh -i "C:\Users\redho\Documents\projetcode\dataengineer\Projet8\greencoop-key.p
 ### 4. Terminal 3 — Shell SSH EC2 (commandes kubectl, logs…)
 
 ```powershell
-ssh -i "C:\Users\redho\Documents\projetcode\dataengineer\Projet8\greencoop-key.pem" ubuntu@ip.EC2.mettre.ici
+ssh -i "chemin/vers/greencoop-key.pem" ubuntu@ip.EC2.mettre.ici
 ```
 
 ### 5. Terminal 4 — DBT docs et lineage (local, indépendant d'AWS)
@@ -620,10 +620,10 @@ dbt docs generate && dbt docs serve    # doc + lineage interactif (port 8080)
 dbt clean                              # supprime target/ et dbt_packages/
 
 # --- Docker / ECR (AWS)
-aws ecr get-login-password --region eu-west-3 | docker login --username AWS --password-stdin 329437500500.dkr.ecr.eu-west-3.amazonaws.com
+aws ecr get-login-password --region eu-west-3 | docker login --username AWS --password-stdin <AWS_ACCOUNT_ID>.dkr.ecr.eu-west-3.amazonaws.com
 docker build -t greencoop-dbt .
-docker tag greencoop-dbt:latest 329437500500.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
-docker push 329437500500.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
+docker tag greencoop-dbt:latest <AWS_ACCOUNT_ID>.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
+docker push <AWS_ACCOUNT_ID>.dkr.ecr.eu-west-3.amazonaws.com/greencoop-dbt:latest
 ```
 
 ---
